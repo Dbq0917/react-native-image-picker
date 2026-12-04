@@ -7,6 +7,14 @@ import {
   Asset,
   MediaType,
 } from '../types';
+import {
+  createCameraSession,
+  normalizeWithdrawSignal,
+  subscribeWithdrawSignal,
+  type WithdrawSignalInput,
+} from './webCameraSession';
+
+export * from './webCameraSession';
 
 const DEFAULT_OPTIONS: Pick<
   ImageLibraryOptions & CameraOptions,
@@ -20,17 +28,23 @@ const DEFAULT_OPTIONS: Pick<
 export function camera(
   options: CameraOptions = DEFAULT_OPTIONS,
   callback?: Callback,
+  withdrawSignalInput?: WithdrawSignalInput,
 ): Promise<ImagePickerResponse> {
   if (options.mediaType !== 'photo') {
     const result = {
       errorCode: 'others' as ErrorCode,
       errorMessage: 'For now, only photo mediaType is supported for web',
-    }
+    };
 
     if (callback) callback(result);
 
     return Promise.resolve(result);
   }
+
+  const withdrawSignal = normalizeWithdrawSignal(
+    withdrawSignalInput ??
+      (options as CameraOptions & {signal?: WithdrawSignalInput}).signal,
+  );
 
   const container = document.createElement('div');
   const wrapper = document.createElement('div');
@@ -43,30 +57,47 @@ export function camera(
   const video = document.createElement('video');
   const canvas = document.createElement('canvas');
 
-  let currentMediaStream: MediaStream | null = null;
+  // The stream and the withdrawn/closed flag live in the same session so
+  // that a stream arriving after withdrawal is reconciled against one state.
+  const session = createCameraSession();
 
   // init video
-  navigator.mediaDevices.getUserMedia({ audio: false, video: true })
-    .then(stream => {
-      currentMediaStream = stream;
+  navigator.mediaDevices
+    .getUserMedia({audio: false, video: true})
+    .then((stream) => {
+      // Late stream (withdraw happened first): stop it on the spot and do
+      // not attach it or emit any result.
+      if (session.acceptLateStream(stream)) {
+        return;
+      }
       video.srcObject = stream;
-      video.play();
-    }).catch(err => {
-      console.log(err);
+      const playback = video.play();
+      if (playback && typeof playback.catch === 'function') {
+        playback.catch((err) => {
+          console.log(err);
+        });
+      }
     })
+    .catch((err) => {
+      console.log(err);
+    });
 
-  const isAlreadyUsingFontAwesome = !!document.getElementsByClassName('fa').length;
+  const isAlreadyUsingFontAwesome =
+    !!document.getElementsByClassName('fa').length;
 
   if (!isAlreadyUsingFontAwesome) {
-    const isAlreadyInjectedFontAwesome = !!document.getElementById('injected-font-awesome');
-    if (!isAlreadyInjectedFontAwesome) { 
+    const isAlreadyInjectedFontAwesome = !!document.getElementById(
+      'injected-font-awesome',
+    );
+    if (!isAlreadyInjectedFontAwesome) {
       // inject font-awesome
       const head = document.getElementsByTagName('HEAD')[0];
       const link = document.createElement('link');
       link.id = 'injected-font-awesome';
       link.rel = 'stylesheet';
       link.type = 'text/css';
-      link.href = 'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/4.7.0/css/font-awesome.min.css';
+      link.href =
+        'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/4.7.0/css/font-awesome.min.css';
       head.appendChild(link);
     }
   }
@@ -82,7 +113,7 @@ export function camera(
     align-items: center;
     justify-content: center;
   `;
-  
+
   wrapper.style.cssText = `
     position: relative;
     min-height: min(480px, 100vh);
@@ -91,8 +122,7 @@ export function camera(
     background-color: #333333;
   `;
 
-  video.style.cssText = 
-  canvas.style.cssText = `
+  video.style.cssText = canvas.style.cssText = `
     position: absolute;
     top: 0;
     left: 0;
@@ -113,7 +143,7 @@ export function camera(
     background-color: #333333;
     border-radius: 0 0 8px 8px;  
   `;
- 
+
   btnCapture.innerHTML = '<i class="fa fa-2x fa-camera"></i>';
   // btnCapture.title = 'Capture';
   btnBack.innerHTML = '<i class="fa fa-2x fa-undo"></i>';
@@ -124,9 +154,10 @@ export function camera(
   // btnCancel.title = 'Cancel';
 
   btnCapture.style.cssText =
-  btnBack.style.cssText =
-  btnSave.style.cssText =
-  btnCancel.style.cssText = `
+    btnBack.style.cssText =
+    btnSave.style.cssText =
+    btnCancel.style.cssText =
+      `
     padding: 10px;
     color: #f2f2f2;
     border: 0;
@@ -152,60 +183,83 @@ export function camera(
       buttons.append(btnCapture);
     }
     buttons.append(btnCancel);
-  }
+  };
 
   handleButtons();
 
-  function stopCamera() {
-    document.body.removeChild(container);
+  let settled = false;
+  let resolvePicker: (result: ImagePickerResponse) => void = () => {};
+  const pickerPromise = new Promise<ImagePickerResponse>((resolve) => {
+    resolvePicker = resolve;
+  });
 
-    if (!currentMediaStream) return;
-  
-    currentMediaStream.getTracks().forEach((track) => {
-      track.stop();
-    });
+  let unsubscribeWithdrawSignal: () => void = () => {};
+
+  // Single teardown path shared by save (normal frame), cancel/withdraw and
+  // the export-layer withdraw signal. Closing the session marks the withdrawn
+  // flag and stops the stream currently held; a stream arriving later sees
+  // the flag via acceptLateStream and stops itself.
+  const teardown = () => {
+    unsubscribeWithdrawSignal();
+    session.close();
+
+    if (container.parentNode) {
+      container.parentNode.removeChild(container);
+    }
     video.srcObject = null;
-    currentMediaStream = null;
-  }
+  };
 
-  return new Promise((resolve) => {
-    btnCapture.addEventListener('click', async () => {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      canvas.getContext('2d')?.drawImage(video, 0, 0, canvas.width, canvas.height);
-      hasPhoto = true;
-      handleButtons();
-    })
+  const finish = (result: ImagePickerResponse) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
 
-    btnBack.addEventListener('click', () => {
-      canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
-      hasPhoto = false;
-      handleButtons();
-    })
-
-    btnSave.addEventListener('click', async () => {
-      const uri = canvas.toDataURL('image/png');
-      const asset: Asset = { uri };
-      const result = {assets: [asset]};
-
+    try {
       if (callback) callback(result);
-      resolve(result);
+    } finally {
+      resolvePicker(result);
+      teardown();
+    }
+  };
 
-      stopCamera();
-    })
-    
-    btnCancel.addEventListener('click', async () => {
-      const result = {
-        assets: [],
-        didCancel: true,
-      }
+  unsubscribeWithdrawSignal = subscribeWithdrawSignal(withdrawSignal, () => {
+    finish({
+      assets: [],
+      didCancel: true,
+    });
+  });
 
-      if (callback) callback(result);
-      resolve(result);
+  btnCapture.addEventListener('click', async () => {
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas
+      .getContext('2d')
+      ?.drawImage(video, 0, 0, canvas.width, canvas.height);
+    hasPhoto = true;
+    handleButtons();
+  });
 
-      stopCamera();
-    })
-  })
+  btnBack.addEventListener('click', () => {
+    canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
+    hasPhoto = false;
+    handleButtons();
+  });
+
+  btnSave.addEventListener('click', async () => {
+    const uri = canvas.toDataURL('image/png');
+    const asset: Asset = {uri};
+    finish({assets: [asset]});
+  });
+
+  btnCancel.addEventListener('click', () => {
+    finish({
+      assets: [],
+      didCancel: true,
+    });
+  });
+
+  return pickerPromise;
 }
 
 export function imageLibrary(
